@@ -11,14 +11,16 @@ from __future__ import annotations
 
 import gzip
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
 import comfy.model_management
+import comfy.model_prefetch
 import comfy.ops
 import comfy.sd
 import comfy.utils
+from comfy.text_encoders.llama import apply_penalty, penalty_active
 
 from .model import (
     BOS_TOKEN_ID,
@@ -86,12 +88,14 @@ class UnlimitedSVGTokenizer:
         image_size: int = 2048,
         alpha_bg: tuple[int, int, int] = (255, 255, 255),
         skip_template: bool = False,
+        svg_prefix: str = "",
         **kwargs,
     ) -> dict[str, list[list[tuple[Any, float]]]]:
         """Build token stream matching `modeling_unlimitedsvg.py` plain SFT prompt formatting.
 
         Image placeholders are carried as `{"type": "image", "data": tensor, "image_size": int}`
         dicts and expanded into DeepEncoder embeddings inside `UnlimitedSVGTE.embeds`.
+        `svg_prefix` is already-generated SVG markup appended after the prompt, so generation continues it.
         """
         img_list: list[torch.Tensor] = []
         if image is not None:
@@ -136,6 +140,8 @@ class UnlimitedSVGTokenizer:
         tail = IMAGE_TOKEN.join(splits[len(img_list) :]) if len(splits) > len(img_list) else ""
         if tail:
             items.extend(self.encode(tail))
+        if svg_prefix:
+            items.extend(self.encode(svg_prefix))
 
         return {"unlimited_svg": [[(item, 1.0) for item in items]]}
 
@@ -153,9 +159,10 @@ def _sample_next_token(
     top_p: float,
     min_p: float,
     gen: torch.Generator,
-) -> int:
+) -> torch.Tensor:
+    """Pick the next token on the logits' device; returns a 1-element long tensor without a host sync."""
     if not do_sample or temperature <= 0.0:
-        return int(logits.argmax())
+        return logits.argmax().view(1)
     logits = logits / float(temperature)
     if top_k and top_k > 0:
         k = min(int(top_k), logits.shape[-1])
@@ -168,11 +175,7 @@ def _sample_next_token(
         sorted_p, idx = probs.sort(descending=True)
         drop = sorted_p.cumsum(-1) - sorted_p > float(top_p)
         probs = probs.scatter(0, idx, sorted_p.masked_fill(drop, 0.0))
-    total = probs.sum()
-    if total <= 0.0 or not torch.isfinite(total):
-        return int(logits.argmax())
-    probs = probs / total
-    return int(torch.multinomial(probs.cpu(), 1, generator=gen))
+    return torch.multinomial(probs, 1, generator=gen)
 
 
 class UnlimitedSVGTE(torch.nn.Module):
@@ -211,13 +214,13 @@ class UnlimitedSVGTE(torch.nn.Module):
         return missing, unexpected
 
     def memory_estimation_function(self, tokens, device=None) -> int:
-        # Chunked SAM-ViT-B + CLIP-L-14 activations (~1.4 GB) + KV cache headroom (~1.6 GB).
+        # fp32 SAM-ViT-B + CLIP-L-14 activations (~2 GB), freed before the fixed-capacity KV cache (~2 GB at 32k) is allocated.
         n_images = 0
         if tokens:
             for t in next(iter(tokens.values()))[0]:
                 if isinstance(t[0], dict) and t[0].get("type") == "image":
                     n_images += 1
-        return max(1, n_images) * 1_500_000_000 + 1_500_000_000
+        return max(1, n_images) * 2_000_000_000 + 1_500_000_000
 
     def _build_embeds(self, items: list[Any], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         parts: list[torch.Tensor] = []
@@ -231,8 +234,10 @@ class UnlimitedSVGTE(torch.nn.Module):
                 parts.append(self.net.model.embed_tokens(tok_ids, out_dtype=dtype)[0])
                 run = []
             if isinstance(item, dict) and item.get("type") == "image":
-                pix = item["data"].to(device=device, dtype=dtype)
-                parts.append(self.net.model.encode_image(pix))
+                # fp32 compute for the vision encoder: bf16 drifts ~14% from fp32 on its 2048px tokens and
+                # measurably costs SVG fidelity, for ~0.35 s and ~1 GB of transient activations
+                pix = item["data"].to(device=device, dtype=torch.float32)
+                parts.append(self.net.model.encode_image(pix).to(dtype))
         return torch.cat(parts, dim=0).unsqueeze(0)
 
     @torch.inference_mode()
@@ -250,7 +255,9 @@ class UnlimitedSVGTE(torch.nn.Module):
         presence_penalty: float = 0.0,
         mtp: Any = True,
         no_repeat_ngram_size: int = 0,
+        stop_check: Optional[Callable[[list[int]], bool]] = None,
     ) -> list[int]:
+        """`stop_check(generated_ids)` is polled every 16 tokens; returning True ends generation early."""
         device = self.execution_device or comfy.model_management.get_torch_device()
         dtype = self.compute_dtype
         if comfy.model_management.is_device_cpu(device) and dtype == torch.bfloat16:
@@ -261,59 +268,69 @@ class UnlimitedSVGTE(torch.nn.Module):
 
         max_pos = self.net.config.max_position_embeddings
         prompt_len = int(x.shape[1])
-        budget = min(int(max_length), max(1, max_pos - prompt_len - 1))
-        state = self.net.model.init_state(prompt_len + budget + 1, device=device, dtype=dtype)
+        budget = min(int(max_length), max(1, max_pos - prompt_len))
+        state = self.net.model.init_state(prompt_len + budget, device=device, dtype=dtype)
 
-        gen = torch.Generator(device="cpu").manual_seed(int(seed) if seed is not None else 0)
+        gen = torch.Generator(device=device).manual_seed(int(seed) if seed is not None else 0)
         out: list[int] = []
-        seen_set: set[int] = set()
-        use_rep = repetition_penalty != 1.0
-        use_pres = presence_penalty != 0.0
-        use_ngram = int(no_repeat_ngram_size or 0) > 0
+        penalty_mask = torch.zeros((self.net.config.vocab_size,), dtype=torch.bool, device=device) if penalty_active(repetition_penalty, presence_penalty) else None
         ngram_n = int(no_repeat_ngram_size or 0)
         ngram_table: dict[tuple[int, ...], set[int]] = {}
 
+        compile_allocations = comfy.model_prefetch.malloc_graph_enabled(device)
+        embed = self.net.model.embed_tokens
         pbar = comfy.utils.ProgressBar(budget)
         token_buf = torch.empty((1, 1), dtype=torch.long, device=device)
 
-        for step in range(budget):
-            h = self.net.model.forward_embeds(x, state)[:, -1]
-            logits = self.net.lm_head(h).float()[0]
+        try:
+            for step in range(budget):
+                if step > 0:
+                    if compile_allocations:
+                        comfy.model_prefetch.malloc_graph_begin(device)
+                    x = embed(token_buf, out_dtype=dtype)
+                h = self.net.model.forward_embeds(x, state)[:, -1]
+                logits = self.net.lm_head(h).float()[0]
 
-            if (use_rep or use_pres) and seen_set:
-                seen_idx = torch.tensor(sorted(seen_set), dtype=torch.long, device=device)
-                if use_rep:
-                    vals = logits[seen_idx]
-                    logits[seen_idx] = torch.where(vals > 0, vals / repetition_penalty, vals * repetition_penalty)
-                if use_pres:
-                    logits[seen_idx] = logits[seen_idx] - presence_penalty
+                if penalty_mask is not None:
+                    logits = torch.where(penalty_mask, apply_penalty(logits, repetition_penalty, presence_penalty), logits)
+                if ngram_n > 0 and len(out) >= ngram_n - 1:
+                    banned = ngram_table.get(tuple(out[len(out) - ngram_n + 1 :]))
+                    if banned:
+                        logits[torch.tensor(sorted(banned), dtype=torch.long, device=device)] = float("-inf")
 
-            if use_ngram and len(out) >= ngram_n - 1:
-                prefix = tuple(out[-(ngram_n - 1) :])
-                banned = ngram_table.get(prefix)
-                if banned:
-                    logits[torch.tensor(sorted(banned), dtype=torch.long, device=device)] = float("-inf")
+                token_buf.view(-1).copy_(_sample_next_token(logits, do_sample, temperature, top_k, top_p, min_p, gen))
+                if penalty_mask is not None:
+                    penalty_mask.index_fill_(0, token_buf.view(-1), True)
+                del h, logits, x
+                if step > 0 and compile_allocations:
+                    comfy.model_prefetch.malloc_graph_end()
 
-            tok = _sample_next_token(logits, do_sample, temperature, top_k, top_p, min_p, gen)
-            if tok == EOS_TOKEN_ID:
-                break
+                tok = int(token_buf)
+                if step == 0 and hasattr(embed, "_v"):
+                    # prefill's transients can evict body pages and lower the VBAR watermark: let the decode fault them back
+                    vbar = embed._v[0]
+                    comfy.model_management.reset_cast_buffers()
+                    vbar.set_watermark(vbar.max_size)
+                if tok == EOS_TOKEN_ID:
+                    break
 
-            if use_ngram and len(out) >= ngram_n - 1:
-                prefix = tuple(out[-(ngram_n - 1) :])
-                ngram_table.setdefault(prefix, set()).add(tok)
-            if use_rep or use_pres:
-                seen_set.add(tok)
-
-            out.append(tok)
-            if (step & 15) == 0:
-                pbar.update_absolute(step + 1, budget)
-                comfy.model_management.throw_exception_if_processing_interrupted()
-
-            token_buf[0, 0] = tok
-            x = self.net.model.embed_tokens(token_buf, out_dtype=dtype)
+                if ngram_n > 0 and len(out) >= ngram_n - 1:
+                    ngram_table.setdefault(tuple(out[len(out) - ngram_n + 1 :]), set()).add(tok)
+                out.append(tok)
+                if (step & 15) == 0:
+                    pbar.update_absolute(step + 1, budget)
+                    comfy.model_management.throw_exception_if_processing_interrupted()
+                if stop_check is not None and (len(out) & 15) == 0 and stop_check(out):
+                    break
+        finally:
+            comfy.model_prefetch.cleanup_prefetch_queues()
 
         pbar.update_absolute(budget, budget)
         return out
+
+    def get_dynamic_vram__units(self):
+        # one VBAR unit per decoder layer, so the decode loop can capture and replay per-layer CUDA graphs
+        return list(self.net.model.layers), []
 
 
 def clip_target():

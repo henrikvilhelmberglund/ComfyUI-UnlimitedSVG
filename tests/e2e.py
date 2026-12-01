@@ -80,7 +80,7 @@ def main() -> None:
     node_list = asyncio.run(ext.get_node_list())
     node_ids = [n.define_schema().node_id for n in node_list]
     print("Registered V3 nodes:", node_ids)
-    assert len(node_list) == 4
+    assert len(node_list) == 6
 
     nodes = pack.unlimited_svg.nodes
     os.makedirs(args.out, exist_ok=True)

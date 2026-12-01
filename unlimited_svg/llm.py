@@ -17,14 +17,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Optional
 
+import comfy_kitchen
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 import comfy.ops
-from comfy.text_encoders.llama import moe_experts_forward
+from comfy.text_encoders.llama import RMSNorm, apply_rope, moe_experts_forward
 
 
 @dataclass
@@ -47,97 +47,17 @@ class UnlimitedSVGLLMConfig:
     max_position_embeddings: int = 32768
 
 
-class RMSNorm(nn.Module):
-    """DeepSeek-V2 / Llama RMSNorm (fp32 variance, cast back to input dtype)."""
+class KVState:
+    """Fill state shared by the fixed-capacity [B, capacity, H, D] per-layer KV caches.
 
-    def __init__(self, hidden_size: int, eps: float = 1e-6, device=None, dtype=None):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size, device=device, dtype=dtype))
-        self.variance_epsilon = eps
+    With `lengths` set (comfy_kitchen flash decode available), single-token decode writes at the
+    device-side `position` and attends over `lengths`, so the decode step is CUDA-graph replayable.
+    """
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        x = hidden_states.to(torch.float32)
-        variance = x.pow(2).mean(-1, keepdim=True)
-        x = x * torch.rsqrt(variance + self.variance_epsilon)
-        w = comfy.ops.cast_to_input(self.weight, hidden_states, copy=False)
-        return w * x.to(input_dtype)
-
-
-class KVCache:
-    """Growable pre-allocated KV cache (grows in 4096-token chunks to avoid upfront 2 GB allocation)."""
-
-    CHUNK = 4096
-
-    def __init__(self, max_capacity: int):
-        self.max_capacity = max_capacity
-        self.k: Optional[torch.Tensor] = None
-        self.v: Optional[torch.Tensor] = None
+    def __init__(self, device: torch.device, flash_decode: bool):
         self.n = 0
-
-    def _ensure_capacity(self, needed: int, k: torch.Tensor) -> None:
-        if needed > self.max_capacity:
-            raise ValueError(f"Unlimited-SVG: sequence length {needed} exceeds max_position_embeddings ({self.max_capacity})")
-        if self.k is None:
-            cap = min(self.max_capacity, max(needed, self.CHUNK))
-            self.k = k.new_empty(k.shape[0], k.shape[1], cap, k.shape[3])
-            self.v = k.new_empty(k.shape[0], k.shape[1], cap, k.shape[3])
-        elif needed > self.k.shape[2]:
-            new_cap = min(self.max_capacity, max(needed, self.k.shape[2] + self.CHUNK))
-            new_k = k.new_empty(k.shape[0], k.shape[1], new_cap, k.shape[3])
-            new_v = k.new_empty(k.shape[0], k.shape[1], new_cap, k.shape[3])
-            new_k[:, :, : self.n] = self.k[:, :, : self.n]
-            new_v[:, :, : self.n] = self.v[:, :, : self.n]
-            self.k, self.v = new_k, new_v
-
-    def append(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        s = k.shape[2]
-        self._ensure_capacity(self.n + s, k)
-        self.k[:, :, self.n : self.n + s] = k
-        self.v[:, :, self.n : self.n + s] = v
-        self.n += s
-        return self.k[:, :, : self.n], self.v[:, :, : self.n]
-
-
-class RoPECache:
-    """Precomputed split-half Llama RoPE cos/sin tables."""
-
-    def __init__(self, head_dim: int, theta: float, device: torch.device, dtype: torch.dtype, initial_len: int = 4096):
-        self.head_dim = head_dim
-        self.theta = theta
-        self.inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
-        self.cos: Optional[torch.Tensor] = None
-        self.sin: Optional[torch.Tensor] = None
-        self.dtype = dtype
-        self._build(initial_len)
-
-    def _build(self, seq_len: int) -> None:
-        t = torch.arange(seq_len, device=self.inv_freq.device, dtype=torch.float32)
-        freqs = torch.outer(t, self.inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        self.cos = emb.cos().to(self.dtype)
-        self.sin = emb.sin().to(self.dtype)
-
-    def get(self, start: int, length: int) -> tuple[torch.Tensor, torch.Tensor]:
-        end = start + length
-        if self.cos is None or end > self.cos.shape[0]:
-            new_len = max(end, (self.cos.shape[0] if self.cos is not None else 0) + 4096)
-            self._build(new_len)
-        return self.cos[start:end].unsqueeze(0).unsqueeze(0), self.sin[start:end].unsqueeze(0).unsqueeze(0)
-
-
-def rotate_half(x: torch.Tensor) -> torch.Tensor:
-    half = x.shape[-1] // 2
-    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
-
-
-def apply_rope_split_half(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
+        self.position = torch.zeros((1,), device=device, dtype=torch.int64)
+        self.lengths = torch.zeros((1,), device=device, dtype=torch.int32) if flash_decode else None
 
 
 class SwiGLUMLP(nn.Module):
@@ -254,21 +174,27 @@ class LlamaMHA(nn.Module):
         self.v_proj = ops.Linear(config.hidden_size, self.num_kv_heads * self.head_dim, bias=False, device=device, dtype=dtype)
         self.o_proj = ops.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False, device=device, dtype=dtype)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        cache: KVCache,
-    ) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, freqs_cis: torch.Tensor, cache: tuple[torch.Tensor, torch.Tensor], kv: KVState) -> torch.Tensor:
         b, s, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(hidden_states).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(hidden_states).view(b, s, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(b, s, self.num_kv_heads, self.head_dim)
 
-        q, k = apply_rope_split_half(q, k, cos, sin)
-        k, v = cache.append(k, v)
+        q, k = apply_rope(q, k, freqs_cis)
+        k = k.transpose(1, 2)
+        k_cache, v_cache = cache
 
+        if s == 1 and kv.lengths is not None:
+            k_cache.index_copy_(1, kv.position, k)
+            v_cache.index_copy_(1, kv.position, v)
+            attn_out = comfy_kitchen.flash_attention_decode(q.transpose(1, 2), k_cache, v_cache, kv.lengths)
+            return self.o_proj(attn_out.reshape(b, s, self.num_heads * self.head_dim))
+
+        end = kv.n + s
+        k_cache[:, kv.n : end] = k
+        v_cache[:, kv.n : end] = v
+        k = k_cache[:, :end].transpose(1, 2)
+        v = v_cache[:, :end].transpose(1, 2)
         if self.num_kv_groups > 1:
             k = k.repeat_interleave(self.num_kv_groups, dim=1)
             v = v.repeat_interleave(self.num_kv_groups, dim=1)
@@ -306,8 +232,8 @@ class DeepseekV2DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cache: KVCache) -> torch.Tensor:
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache)
+    def forward(self, x: torch.Tensor, freqs_cis: torch.Tensor, cache: tuple[torch.Tensor, torch.Tensor], kv: KVState) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x), freqs_cis, cache, kv)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 

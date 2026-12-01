@@ -12,6 +12,8 @@ from .unlimited_svg.nodes import NODES
 
 register()
 
+WEB_DIRECTORY = "./web"  # live SVG preview on the nodes while generating
+
 
 class UnlimitedSVGExtension(ComfyExtension):
     @override
@@ -23,4 +25,4 @@ async def comfy_entrypoint() -> UnlimitedSVGExtension:
     return UnlimitedSVGExtension()
 
 
-__all__ = ["UnlimitedSVGExtension", "comfy_entrypoint"]
+__all__ = ["UnlimitedSVGExtension", "comfy_entrypoint", "WEB_DIRECTORY"]
